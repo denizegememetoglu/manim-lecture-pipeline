@@ -78,7 +78,9 @@ jobs:
           PS2_COLLECT=narr.jsonl manim -ql -s --disable_caching --media_dir /tmp/mc "$F" -a > /tmp/collect.log 2>&1 || (tail -50 /tmp/collect.log; exit 1)
           wc -l narr.jsonl
           CONC=4 MAXCH=900 python tts2.py narr.jsonl audio durations.json
-          mkdir -p /tmp/out && cp -r audio durations.json narr.jsonl /tmp/out/
+          # the artifact carries its own folder, so a download has the same layout
+          # whether one artifact matches the pattern or many
+          mkdir -p "/tmp/out/tts-$F" && cp -r audio durations.json narr.jsonl "/tmp/out/tts-$F/"
       - uses: actions/upload-artifact@v7
         with:
           name: tts-${{ matrix.file }}
@@ -98,6 +100,7 @@ jobs:
         with:
           pattern: tts-*
           path: /tmp/tts
+          merge-multiple: true
           run-id: ${{ inputs.tts_run || github.run_id }}
           github-token: ${{ github.token }}
       - id: p
@@ -145,6 +148,7 @@ jobs:
         with:
           pattern: tts-*
           path: /tmp/tts
+          merge-multiple: true
           run-id: ${{ inputs.tts_run || github.run_id }}
           github-token: ${{ github.token }}
       - name: Install
@@ -186,12 +190,14 @@ jobs:
         with:
           pattern: tts-*
           path: /tmp/tts
+          merge-multiple: true
           run-id: ${{ inputs.tts_run || github.run_id }}
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@v8
         with:
           pattern: vid-*
-          path: /tmp/vids_raw
+          path: /tmp/vids
+          merge-multiple: true
       - name: Install
         run: |
           sudo apt-get -qq update
@@ -201,8 +207,7 @@ jobs:
         env:
           SCENES: ${{ needs.plan.outputs.scenes }}
         run: |
-          mkdir -p /tmp/vids /tmp/audio
-          cp /tmp/vids_raw/vid-*/* /tmp/vids/
+          mkdir -p /tmp/audio
           cp /tmp/tts/tts-*/audio/*.wav /tmp/audio/
           python3 framework/assemble.py /tmp/vids /tmp/audio /tmp/lecture.mp4 $SCENES
       - uses: actions/upload-artifact@v7
