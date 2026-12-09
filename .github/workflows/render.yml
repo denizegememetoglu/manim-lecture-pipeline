@@ -1,0 +1,212 @@
+name: render-lecture
+
+# Manual trigger only. Renders the Manim scenes of one lecture directory in parallel:
+#   files    -> list the scene files (s_p*.py)
+#   tts      -> one job per scene file: collect the narration and synthesize it with edge-tts
+#   plan     -> balance the scenes into groups by narration length
+#   render   -> one job per group: render every scene to an mp4 plus a timeline json
+#   assemble -> place the narration clips on the timelines and concatenate the scenes
+# Artifacts: tts-<file> (wav + durations), vid-<group> (mp4 + timeline json), lecture (final mp4)
+on:
+  workflow_dispatch:
+    inputs:
+      dir:
+        description: "Lecture directory (contains s_p*.py)"
+        default: "examples/demo"
+      files:
+        description: "Space-separated scene files (empty = all s_p*.py)"
+        default: ""
+      quality:
+        description: "Manim quality flag"
+        default: "-qm"
+      groups:
+        description: "Max parallel render jobs"
+        default: "20"
+      only:
+        description: "Space-separated scene names to render (empty = all)"
+        default: ""
+      tts_run:
+        description: "Reuse TTS artifacts from this run id (empty = synthesize now)"
+        default: ""
+
+permissions:
+  actions: read
+  contents: read
+
+# The inputs reach the scripts as environment variables and are never pasted into the script text.
+env:
+  DIR: ${{ inputs.dir }}
+  FILES: ${{ inputs.files }}
+  QUALITY: ${{ inputs.quality }}
+  MAX_GROUPS: ${{ inputs.groups }}
+  ONLY: ${{ inputs.only }}
+
+jobs:
+  files:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.f.outputs.list }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: f
+        run: |
+          cd "$DIR"
+          if [ -n "$FILES" ]; then L="$FILES"; else L=$(ls s_p*.py); fi
+          echo "list=$(printf '%s\n' $L | python3 -c 'import sys,json; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')" >> "$GITHUB_OUTPUT"
+
+  tts:
+    needs: files
+    if: ${{ inputs.tts_run == '' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        file: ${{ fromJson(needs.files.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y libcairo2-dev libpango1.0-dev ffmpeg texlive texlive-latex-extra dvisvgm > /dev/null
+          pip -q install manim edge-tts numpy
+      - name: Collect narration + TTS
+        env:
+          F: ${{ matrix.file }}
+        run: |
+          cp framework/*.py "$DIR/"
+          cd "$DIR"
+          PS2_COLLECT=narr.jsonl manim -ql -s --disable_caching --media_dir /tmp/mc "$F" -a > /tmp/collect.log 2>&1 || (tail -50 /tmp/collect.log; exit 1)
+          wc -l narr.jsonl
+          CONC=4 MAXCH=900 python tts2.py narr.jsonl audio durations.json
+          mkdir -p /tmp/out && cp -r audio durations.json narr.jsonl /tmp/out/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tts-${{ matrix.file }}
+          path: /tmp/out
+          retention-days: 7
+
+  plan:
+    needs: [files, tts]
+    if: ${{ always() && needs.files.result == 'success' && (needs.tts.result == 'success' || needs.tts.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    outputs:
+      groups: ${{ steps.p.outputs.groups }}
+      scenes: ${{ steps.p.outputs.scenes }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tts-*
+          path: /tmp/tts
+          run-id: ${{ inputs.tts_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - id: p
+        env:
+          FILE_LIST: ${{ needs.files.outputs.list }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import ast, json, os
+          D = os.environ["DIR"]
+          files = json.loads(os.environ["FILE_LIST"])
+          only = os.environ["ONLY"].split()
+          jobs = []
+          for f in files:
+              durs = json.load(open(f"/tmp/tts/tts-{f}/durations.json"))
+              narr = [json.loads(l) for l in open(f"/tmp/tts/tts-{f}/narr.jsonl")]
+              tree = ast.parse(open(os.path.join(D, f)).read())
+              scenes = next(ast.literal_eval(n.value) for n in tree.body
+                            if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "SCENES")
+              for s in scenes:
+                  if only and s not in only:
+                      continue
+                  t = sum(durs.get(d["key"], 0) + 0.5 for d in narr if d["scene"] == s)
+                  jobs.append((t, f, s))
+          G = min(int(os.environ["MAX_GROUPS"]), len(jobs))
+          groups = [[0.0, []] for _ in range(G)]
+          for t, f, s in sorted(jobs, reverse=True):          # longest-processing-time first
+              g = min(groups, key=lambda x: x[0]); g[0] += t; g[1].append(f"{f}:{s}")
+          out = [{"id": i, "items": " ".join(g[1])} for i, g in enumerate(groups) if g[1]]
+          print("groups=" + json.dumps(out))
+          print("scenes=" + " ".join(s for _, _, s in jobs))    # playback order, for the assemble job
+          EOF
+
+  render:
+    needs: [plan]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        group: ${{ fromJson(needs.plan.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tts-*
+          path: /tmp/tts
+          run-id: ${{ inputs.tts_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Install
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y libcairo2-dev libpango1.0-dev ffmpeg texlive texlive-latex-extra dvisvgm > /dev/null
+          pip -q install manim numpy
+      - name: Render
+        env:
+          ITEMS: ${{ matrix.group.items }}
+        run: |
+          cp framework/*.py "$DIR/"
+          cd "$DIR"
+          mkdir -p /tmp/out
+          failed=0
+          for item in $ITEMS; do
+            F=${item%%:*}; S=${item##*:}
+            cp /tmp/tts/tts-$F/durations.json durations.json
+            manim $QUALITY --disable_caching -v WARNING --media_dir /tmp/m_$S "$F" "$S" || { echo "FAILED $S"; failed=1; continue; }
+            cp /tmp/m_$S/videos/${F%.py}/*/$S.mp4 /tmp/out/
+            cp timeline/$S.json /tmp/out/
+            echo "done $S"
+          done
+          exit $failed    # the scenes that did render are still uploaded below
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: vid-${{ matrix.group.id }}
+          path: /tmp/out
+          retention-days: 7
+
+  assemble:
+    needs: [plan, render]
+    if: ${{ always() && needs.render.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tts-*
+          path: /tmp/tts
+          run-id: ${{ inputs.tts_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: vid-*
+          path: /tmp/vids_raw
+      - name: Install
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y ffmpeg > /dev/null
+          pip -q install numpy
+      - name: Assemble
+        env:
+          SCENES: ${{ needs.plan.outputs.scenes }}
+        run: |
+          mkdir -p /tmp/vids /tmp/audio
+          cp /tmp/vids_raw/vid-*/* /tmp/vids/
+          cp /tmp/tts/tts-*/audio/*.wav /tmp/audio/
+          python3 framework/assemble.py /tmp/vids /tmp/audio /tmp/lecture.mp4 $SCENES
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lecture
+          path: /tmp/lecture.mp4
+          retention-days: 7
